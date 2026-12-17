@@ -1,0 +1,182 @@
+name: SAATEA CASTLE — Master Quality Build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "saatea-castle-phase1.zip"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: saatea-master-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  quality-and-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare report directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/reports"
+          printf 'run_id=%s\ncommit=%s\nstarted_utc=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$(date -u +%FT%TZ)" > reports/run.txt
+
+      - name: Extract project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="saatea-castle-phase1.zip"
+          test -s "$ZIP_FILE" || { echo '::error::Missing saatea-castle-phase1.zip at repository root'; exit 1; }
+          mkdir -p unpacked
+          unzip -q "$ZIP_FILE" -d unpacked
+          mapfile -t PROJECT_FILES < <(find unpacked -type f -name project.godot)
+          test "${#PROJECT_FILES[@]}" -eq 1 || { echo '::error::Expected exactly one project.godot'; exit 1; }
+          PROJECT_DIR="$(dirname "${PROJECT_FILES[0]}")"
+          ROOT_DIR="$GITHUB_WORKSPACE/unpacked"
+          test -f "$PROJECT_DIR/export_presets.cfg" || { echo '::error::Missing export_presets.cfg'; exit 1; }
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "ROOT_DIR=$ROOT_DIR" >> "$GITHUB_ENV"
+          find "$ROOT_DIR" -maxdepth 4 -type f -printf '%P (%s bytes)\n' | sort > reports/file_inventory.txt
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run safe housekeeping
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$ROOT_DIR/tools/repair_safe.py" --root "$ROOT_DIR" --output "$GITHUB_WORKSPACE/reports/repairs.json" | tee reports/repair.log
+
+      - name: Validate project, data, and asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$ROOT_DIR/tools/validate_project.py" --project "$PROJECT_DIR" --output "$GITHUB_WORKSPACE/reports/project_validation.json" | tee reports/project_validation.log
+          python3 "$ROOT_DIR/tools/validate_data.py" --project "$PROJECT_DIR" --output "$GITHUB_WORKSPACE/reports/data_validation.json" | tee reports/data_validation.log
+          python3 "$ROOT_DIR/tools/asset_manifest.py" --project "$PROJECT_DIR" --output "$GITHUB_WORKSPACE/reports/asset_hashes.json" | tee reports/asset_manifest.log
+
+      - name: Test quality tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile "$ROOT_DIR"/tools/*.py
+          PYTHONPATH="$ROOT_DIR/tools" python3 -m unittest discover -s "$ROOT_DIR/tools" -p 'test_*.py' -v 2>&1 | tee reports/python_tests.log
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4.0.4
+        with:
+          packages: "platform-tools"
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK_ROOT"
+          yes | sdkmanager --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          sdkmanager --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "cmdline-tools;latest" "cmake;3.10.2.4988404" "ndk;23.2.8568313"
+          for required in "$SDK_ROOT/platform-tools/adb" "$SDK_ROOT/platforms/android-34" "$SDK_ROOT/build-tools/34.0.0" "$SDK_ROOT/cmdline-tools/latest" "$SDK_ROOT/cmake/3.10.2.4988404" "$SDK_ROOT/ndk/23.2.8568313"; do test -e "$required" || { echo "::error::Missing SDK component $required"; exit 1; }; done
+
+      - name: Install Godot 4.3 and export templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
+          curl -L --fail --retry 3 https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip -o godot.zip
+          unzip -oq godot.zip -d godot-bin
+          GODOT_BIN="$(find godot-bin -type f -name 'Godot_v4.3-stable_linux.x86_64' | head -n 1)"
+          test -n "$GODOT_BIN"; chmod +x "$GODOT_BIN"; echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
+          curl -L --fail --retry 3 https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -o templates.tpz
+          mkdir -p template-unpack; unzip -oq templates.tpz -d template-unpack
+          test -d template-unpack/templates
+          cp -a template-unpack/templates/. "$HOME/.local/share/godot/export_templates/4.3.stable/"
+          test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_debug.apk"
+
+      - name: Configure debug signing and Android preset
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p=Path(os.environ['PROJECT_DIR'])/'export_presets.cfg'
+          s=p.read_text(encoding='utf-8')
+          for old,new in {
+            'keystore/debug=""':f'keystore/debug="{Path.home()}/.android/debug.keystore"',
+            'keystore/debug_user=""':'keystore/debug_user="androiddebugkey"',
+            'keystore/debug_password=""':'keystore/debug_password="android"'
+          }.items():
+            if old not in s: raise SystemExit(f'Missing expected preset key: {old}')
+            s=s.replace(old,new,1)
+          s='\n'.join(line for line in s.splitlines() if not line.strip().startswith(('gradle_build/min_sdk=','gradle_build/target_sdk=')))+'\n'
+          p.write_text(s,encoding='utf-8')
+          project=Path(os.environ['PROJECT_DIR'])/'project.godot'
+          t=project.read_text(encoding='utf-8')
+          if 'textures/vram_compression/import_etc2_astc=true' not in t:
+            if '[rendering]' not in t: t+='\n[rendering]\n'
+            t=t.replace('[rendering]','[rendering]\ntextures/vram_compression/import_etc2_astc=true',1)
+            project.write_text(t,encoding='utf-8')
+          PY
+
+      - name: Import and validate Godot project headlessly
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=15s 300s "$GODOT_BIN" --headless --editor --path "$PROJECT_DIR" --quit 2>&1 | tee reports/godot_import.log
+
+      - name: Export Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          timeout --signal=TERM --kill-after=20s 300s "$GODOT_BIN" --verbose --headless --path "$PROJECT_DIR" --export-debug "Android" "$GITHUB_WORKSPACE/output/SAATEA_CASTLE-phase1-debug.apk" 2>&1 | tee reports/android_export.log
+          test -s output/SAATEA_CASTLE-phase1-debug.apk || { echo '::error::APK missing or empty'; exit 1; }
+          APK_SIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -n "$APK_SIGNER"
+          "$APK_SIGNER" verify --verbose output/SAATEA_CASTLE-phase1-debug.apk 2>&1 | tee reports/apk_signature.log
+          sha256sum output/SAATEA_CASTLE-phase1-debug.apk | tee reports/apk.sha256
+          stat -c 'apk_size_bytes=%s' output/SAATEA_CASTLE-phase1-debug.apk | tee reports/apk_size.txt
+
+      - name: Create final run summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '# SAATEA CASTLE — CI Run Summary'
+            echo
+            echo "- Run: $GITHUB_RUN_ID"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Result: ${{ job.status }}"
+            echo "- UTC: $(date -u +%FT%TZ)"
+            echo
+            echo 'See the attached logs and JSON reports for detailed results.'
+          } > reports/summary.md
+
+      - name: Upload APK and engineering reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: saatea-castle-phase1-${{ github.run_number }}
+          path: |
+            output/SAATEA_CASTLE-phase1-debug.apk
+            reports/
+          if-no-files-found: warn
+          retention-days: 30
