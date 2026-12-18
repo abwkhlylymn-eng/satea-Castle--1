@@ -1,4 +1,6 @@
+
 name: SAATEA CASTLE Master Build
+
 on:
   workflow_dispatch:
   push:
@@ -6,69 +8,191 @@ on:
     paths:
       - 'saatea-castle-master.zip'
       - '.github/workflows/master.yml'
+
+permissions:
+  contents: read
+
 jobs:
   validate-and-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
       - name: Prepare directories and extract master package
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p reports artifacts
-          if [ -f saatea-castle-master.zip ]; then
+
+          if [[ -f saatea-castle-master.zip ]]; then
+            echo "Found ZIP package; extracting..."
             unzip -o saatea-castle-master.zip -d .
+          else
+            echo "ERROR: ZIP package not found."
+            exit 1
           fi
+
           test -f project/project.godot
+          test -f project/export_presets.cfg
+          test -d tools
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Safe housekeeping
+          cache: false
+
+      - name: Safe housekeeping and repair
+        shell: bash
         run: |
+          set -euo pipefail
           find project -type d -name .godot -prune -exec rm -rf {} +
           python tools/repair_safe.py
+
       - name: Validate project and content
+        shell: bash
         run: |
+          set -euo pipefail
           python tools/validate_project.py
           python tools/validate_data.py
+
       - name: Run domain tests
-        run: python -m unittest discover -s tools -p 'test_*.py' -v
-      - name: Set up Java
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m unittest discover \
+            -s tools -p 'test_*.py' -v \
+            2>&1 | tee reports/domain-tests.log
+
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Android SDK
-        uses: android-actions/setup-android@v3
+
+      # FIX: Use v4 to avoid obsolete Android SDK tools package
+      - name: Install Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: 'yes'
+
       - name: Install Android SDK components
-        run: sdkmanager 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0'
-      - name: Install Godot 4.3
+        shell: bash
         run: |
-          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip -O godot.zip
+          set -euo pipefail
+
+          sdkmanager --version
+
+          sdkmanager --install \
+            'platform-tools' \
+            'platforms;android-34' \
+            'build-tools;34.0.0'
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          sdkmanager --list_installed \
+            | tee reports/android-sdk-installed.txt
+
+      - name: Install Godot 4.3 stable
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p godot-bin
+
+          wget --https-only --tries=3 --timeout=30 \
+            https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip \
+            -O godot.zip
+
           unzip -q godot.zip -d godot-bin
+
           chmod +x godot-bin/Godot_v4.3-stable_linux.x86_64
-          echo "$PWD/godot-bin" >> "$GITHUB_PATH"
-      - name: Install export templates
+
+          godot-bin/Godot_v4.3-stable_linux.x86_64 \
+            --version | tee reports/godot-version.txt
+
+      - name: Install Godot export templates
+        shell: bash
         run: |
-          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -O templates.tpz
+          set -euo pipefail
+
+          wget --https-only --tries=3 --timeout=30 \
+            https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz \
+            -O templates.tpz
+
           mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
-          unzip -q templates.tpz -d "$HOME/.local/share/godot/export_templates/4.3.stable"
+
+          unzip -q -o templates.tpz \
+            -d "$HOME/.local/share/godot/export_templates/4.3.stable"
+
+          test -d "$HOME/.local/share/godot/export_templates/4.3.stable"
+
       - name: Import project headlessly
-        run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --editor --path project --quit
-      - name: Export Android APK
-        run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --path project --export-debug Android artifacts/SAATEA_CASTLE-master-debug.apk
-      - name: Verify APK and generate reports
+        shell: bash
         run: |
+          set -euo pipefail
+
+          godot-bin/Godot_v4.3-stable_linux.x86_64 \
+            --headless \
+            --editor \
+            --path project \
+            --quit \
+            2>&1 | tee reports/godot-import.log
+
+      - name: Export Android debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          godot-bin/Godot_v4.3-stable_linux.x86_64 \
+            --headless \
+            --path project \
+            --export-debug Android \
+            artifacts/SAATEA_CASTLE-master-debug.apk \
+            2>&1 | tee reports/godot-export.log
+
+      - name: Verify APK and generate engineering reports
+        shell: bash
+        run: |
+          set -euo pipefail
+
           test -s artifacts/SAATEA_CASTLE-master-debug.apk
-          apksigner verify artifacts/SAATEA_CASTLE-master-debug.apk
+
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/34.0.0/apksigner"
+
+          if [[ ! -x "$APKSIGNER" ]]; then
+            APKSIGNER="$(command -v apksigner || true)"
+          fi
+
+          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
+            echo "ERROR: apksigner not found."
+            exit 1
+          fi
+
+          "$APKSIGNER" verify \
+            artifacts/SAATEA_CASTLE-master-debug.apk
+
           python tools/package_report.py
-          sha256sum artifacts/SAATEA_CASTLE-master-debug.apk > reports/apk.sha256
+
+          sha256sum artifacts/SAATEA_CASTLE-master-debug.apk \
+            | tee reports/apk.sha256
+
+          ls -lh artifacts/SAATEA_CASTLE-master-debug.apk \
+            | tee reports/apk-size.txt
+
       - name: Upload APK and engineering reports
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: saatea-castle-master-build
+          if-no-files-found: warn
           path: |
             artifacts/*.apk
             reports/**
             project/data/asset_manifest.json
+            project/export_presets.cfg
+            project/project.godot
