@@ -1,0 +1,74 @@
+name: SAATEA CASTLE Master Build
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'saatea-castle-master.zip'
+      - '.github/workflows/master.yml'
+jobs:
+  validate-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Prepare directories and extract master package
+        run: |
+          mkdir -p reports artifacts
+          if [ -f saatea-castle-master.zip ]; then
+            unzip -o saatea-castle-master.zip -d .
+          fi
+          test -f project/project.godot
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Safe housekeeping
+        run: |
+          find project -type d -name .godot -prune -exec rm -rf {} +
+          python tools/repair_safe.py
+      - name: Validate project and content
+        run: |
+          python tools/validate_project.py
+          python tools/validate_data.py
+      - name: Run domain tests
+        run: python -m unittest discover -s tools -p 'test_*.py' -v
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android SDK components
+        run: sdkmanager 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0'
+      - name: Install Godot 4.3
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip -O godot.zip
+          unzip -q godot.zip -d godot-bin
+          chmod +x godot-bin/Godot_v4.3-stable_linux.x86_64
+          echo "$PWD/godot-bin" >> "$GITHUB_PATH"
+      - name: Install export templates
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -O templates.tpz
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
+          unzip -q templates.tpz -d "$HOME/.local/share/godot/export_templates/4.3.stable"
+      - name: Import project headlessly
+        run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --editor --path project --quit
+      - name: Export Android APK
+        run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --path project --export-debug Android artifacts/SAATEA_CASTLE-master-debug.apk
+      - name: Verify APK and generate reports
+        run: |
+          test -s artifacts/SAATEA_CASTLE-master-debug.apk
+          apksigner verify artifacts/SAATEA_CASTLE-master-debug.apk
+          python tools/package_report.py
+          sha256sum artifacts/SAATEA_CASTLE-master-debug.apk > reports/apk.sha256
+      - name: Upload APK and engineering reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: saatea-castle-master-build
+          path: |
+            artifacts/*.apk
+            reports/**
+            project/data/asset_manifest.json
